@@ -41,7 +41,7 @@ class _CrossEncoderReranker:
 
         pairs = [(query, r.text) for r in results]
         try:
-            raw_scores: list[float] = self._model.predict(pairs).tolist()  # type: ignore[arg-type]
+            raw_scores: list[float] = self._model.predict(pairs).tolist()
         except Exception as exc:  # noqa: BLE001 — OOM/CUDA/shape errors degrade to rrf_score
             _log.warning(
                 "CrossEncoder.predict failed (model=%s n_pairs=%d): %s — degrading to rrf_score",
