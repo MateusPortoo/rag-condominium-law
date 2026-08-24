@@ -26,6 +26,7 @@ from rag_condominios.api.schemas import (
 from rag_condominios.api.security import detect_injection
 from rag_condominios.api.state import AppState
 from rag_condominios.core.config import settings
+from rag_condominios.core.resilience import CircuitOpenError
 from rag_condominios.retrieval.crag_actions import (
     ambiguous_action,
     decompose_recompose,
@@ -73,6 +74,17 @@ def _pick_model(
         if settings.openai_frontier_model:
             return openai_client, frontier
         return groq_client, GROQ_MODEL
+    return groq_client, GROQ_MODEL
+
+
+def _fallback_for(
+    llm_client: Any, openai_client: OpenAI, groq_client: Groq
+) -> tuple[Any, str | None]:
+    """Pick a secondary provider so a primary-provider outage degrades to a
+    slower answer instead of a 503. No fallback if OpenAI is the primary and
+    no frontier model is configured."""
+    if llm_client is groq_client:
+        return openai_client, (settings.openai_frontier_model or None)
     return groq_client, GROQ_MODEL
 
 
@@ -244,11 +256,19 @@ def _sync_answer(
     # 5. Model routing
     tier = classify_query(question)
     llm_client, model_name = _pick_model(tier, verdict, openai_client, groq_client)
+    fallback_client, fallback_model = _fallback_for(llm_client, openai_client, groq_client)
 
     # 6. Generate answer
     try:
-        answer = generate(question, final_chunks, llm_client, model_name)
-    except (GroqAPIError, OpenAIError) as exc:
+        answer = generate(
+            question,
+            final_chunks,
+            llm_client,
+            model_name,
+            fallback_client=fallback_client,
+            fallback_model=fallback_model,
+        )
+    except (GroqAPIError, OpenAIError, CircuitOpenError) as exc:
         _log.error("answer generation failed (model=%s): %s", model_name, exc)
         raise HTTPException(status_code=503, detail="LLM service unavailable.")
 
@@ -419,9 +439,17 @@ def _stream_events_inner(
             yield _sse("error", {"message": "Falha na geração da resposta."})
             return
     else:
+        fallback_client, fallback_model = _fallback_for(llm_client, openai_client, groq_client)
         try:
-            answer = generate(question, final_chunks, llm_client, model_name)
-        except (GroqAPIError, OpenAIError) as exc:
+            answer = generate(
+                question,
+                final_chunks,
+                llm_client,
+                model_name,
+                fallback_client=fallback_client,
+                fallback_model=fallback_model,
+            )
+        except (GroqAPIError, OpenAIError, CircuitOpenError) as exc:
             _log.error("stream generation (non-Groq) failed (model=%s): %s", model_name, exc)
             yield _sse("error", {"message": "Falha na geração da resposta."})
             return

@@ -27,7 +27,7 @@ Caminho fino ponta a ponta primeiro (pergunta → resposta sem sofisticação), 
 
 ## Fase 5 — Produção e prova de rigor
 - [x] **DC-01** — trocar ms-marco → bge-reranker-v2-m3 ← *swap feito; delta numérico de `context_precision` ainda não registrado no repo*
-- [ ] **Resiliência** — retry, circuit breaker, fallback
+- [x] **Resiliência** — retry, circuit breaker, fallback
 - [x] **CI/CD completo** — gate CRAG, teste falso positivo do cache, lint desde commit 1, audit de dependências (pip-audit) no CI
 - [ ] **Docker Compose + deploy AWS** — `Dockerfile`/`docker-compose.yml` existem, mas sem deploy AWS
 - [ ] **Observabilidade**

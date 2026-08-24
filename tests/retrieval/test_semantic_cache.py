@@ -2,6 +2,8 @@
 
 from unittest.mock import MagicMock
 
+from qdrant_client.http.exceptions import ResponseHandlingException
+
 from rag_condominios.retrieval.semantic_cache import CachedResponse, QdrantSemanticCache
 
 _EMBEDDING = [0.1] * 1536
@@ -83,3 +85,25 @@ def test_store_payload_contains_question_and_answer() -> None:
     assert payload["question"] == "Qual o prazo?"
     assert payload["answer"] == "60 dias."
     assert payload["crag_verdict"] == "correct"
+
+
+def test_lookup_degrades_to_none_on_qdrant_failure() -> None:
+    """Cache is an optimization, not a critical path — a down cache collection
+    must never break the main query pipeline; treat it as a cache miss."""
+    qdrant = MagicMock()
+    qdrant.query_points.side_effect = ResponseHandlingException("connection reset")
+
+    result = _cache(qdrant).lookup(_EMBEDDING)
+
+    assert result is None
+
+
+def test_store_swallows_qdrant_failure() -> None:
+    """Failing to write to the cache must not raise into the caller — the
+    answer was already generated and returned; caching it is best-effort."""
+    qdrant = MagicMock()
+    qdrant.upsert.side_effect = ResponseHandlingException("connection reset")
+    cache = _cache(qdrant)
+    response = CachedResponse(question="Q", answer="A", crag_verdict="correct", sources=[])
+
+    cache.store(_EMBEDDING, response)  # must not raise
