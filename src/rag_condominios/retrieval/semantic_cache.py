@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from qdrant_client import QdrantClient
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 from qdrant_client.models import Distance, PointStruct, VectorParams
 
 _log = logging.getLogger(__name__)
@@ -55,13 +56,22 @@ class QdrantSemanticCache:
         self._threshold = threshold
 
     def lookup(self, query_embedding: list[float]) -> CachedResponse | None:
-        """Search the cache; return a CachedResponse if a match is found."""
-        results = self._qdrant.query_points(
-            collection_name=SEMANTIC_CACHE_COLLECTION,
-            query=query_embedding,
-            limit=_CACHE_LIMIT,
-            with_payload=True,
-        )
+        """Search the cache; return a CachedResponse if a match is found.
+
+        The cache is an optimization, not a critical path: any Qdrant
+        failure here degrades to a cache miss instead of breaking the
+        main query pipeline.
+        """
+        try:
+            results = self._qdrant.query_points(
+                collection_name=SEMANTIC_CACHE_COLLECTION,
+                query=query_embedding,
+                limit=_CACHE_LIMIT,
+                with_payload=True,
+            )
+        except (UnexpectedResponse, ResponseHandlingException) as exc:
+            _log.warning("semantic cache lookup failed, treating as miss: %s", exc)
+            return None
         if not results.points:
             return None
 
@@ -98,7 +108,11 @@ class QdrantSemanticCache:
         )
 
     def store(self, query_embedding: list[float], response: CachedResponse) -> None:
-        """Insert the response into the cache collection."""
+        """Insert the response into the cache collection.
+
+        Best-effort: the answer was already generated and returned to the
+        caller by this point, so a failure to cache it must not raise.
+        """
         point = PointStruct(
             id=str(uuid.uuid4()),
             vector=query_embedding,
@@ -109,7 +123,10 @@ class QdrantSemanticCache:
                 "sources": response.sources,
             },
         )
-        self._qdrant.upsert(
-            collection_name=SEMANTIC_CACHE_COLLECTION,
-            points=[point],
-        )
+        try:
+            self._qdrant.upsert(
+                collection_name=SEMANTIC_CACHE_COLLECTION,
+                points=[point],
+            )
+        except (UnexpectedResponse, ResponseHandlingException) as exc:
+            _log.warning("semantic cache store failed, response was not cached: %s", exc)

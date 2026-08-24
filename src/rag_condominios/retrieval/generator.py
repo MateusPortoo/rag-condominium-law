@@ -3,14 +3,43 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Iterator, Sequence
 from typing import Any, Protocol
 
+import groq
+import openai
 from groq import APIError as GroqAPIError
 from groq import Groq
 from openai import OpenAIError
 
+from rag_condominios.core.resilience import (
+    CircuitBreaker,
+    CircuitOpenError,
+    RetryConfig,
+    with_retry,
+)
+
 _log = logging.getLogger(__name__)
+
+# Transient — worth retrying. AuthenticationError/BadRequestError are not
+# included: retrying a bad API key or malformed request never succeeds.
+# Groq and OpenAI SDKs mirror the same exception hierarchy, so one tuple
+# of base names covers both clients.
+_LLM_RETRYABLE: tuple[type[Exception], ...] = (
+    groq.APIConnectionError,
+    groq.APITimeoutError,
+    groq.RateLimitError,
+    groq.InternalServerError,
+    openai.APIConnectionError,
+    openai.APITimeoutError,
+    openai.RateLimitError,
+    openai.InternalServerError,
+)
+
+# One failure trips the breaker so a down primary provider fails fast on the
+# *next* request and immediately falls back within the *current* one.
+_generate_breaker = CircuitBreaker(failure_threshold=1, recovery_timeout=30)
 
 GROQ_MODEL = "llama-3.3-70b-versatile"
 MAX_CONTEXT_CHUNKS = 5
@@ -52,32 +81,58 @@ def build_user_message(context: str, query: str) -> str:
     return f"Trechos relevantes da legislação:\n\n{context}\n\nPergunta: {query}"
 
 
+def _call_llm(client: _LLMClient, model: str, user_message: str) -> Any:
+    return client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_message},
+        ],
+        temperature=0,
+    )
+
+
 def generate(
     query: str,
     chunks: Sequence[_Chunk],
     llm_client: _LLMClient,
     model: str = GROQ_MODEL,
+    fallback_client: _LLMClient | None = None,
+    fallback_model: str | None = None,
+    sleep: Any = time.sleep,
 ) -> str:
     """Generate an answer given a query and retrieved context chunks.
 
-    Accepts any client satisfying _LLMClient (Groq or OpenAI).
+    Accepts any client satisfying _LLMClient (Groq or OpenAI). Transient
+    failures (rate limit, timeout, connection, 5xx) are retried with
+    backoff; if the primary client's circuit breaker is open or retries are
+    exhausted and a fallback client is provided, the fallback is tried once
+    before giving up.
     """
     context = build_context(chunks)
     user_message = build_user_message(context, query)
-
     n_chunks = len(chunks)
+    retry_config = RetryConfig(max_attempts=3, base_delay=0.5, retryable_exceptions=_LLM_RETRYABLE)
+
     try:
-        response = llm_client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_message},
-            ],
-            temperature=0,
+        response = _generate_breaker.call(
+            lambda: with_retry(
+                lambda: _call_llm(llm_client, model, user_message),
+                config=retry_config,
+                sleep=sleep,
+            )
         )
-    except (GroqAPIError, OpenAIError) as exc:
+    except (GroqAPIError, OpenAIError, CircuitOpenError) as exc:
         _log.error("LLM generation failed (model=%s, n_chunks=%d): %s", model, n_chunks, exc)
-        raise
+        if fallback_client is None or fallback_model is None:
+            raise
+        _log.warning("falling back to %s after primary model failure", fallback_model)
+        response = with_retry(
+            lambda: _call_llm(fallback_client, fallback_model, user_message),
+            config=retry_config,
+            sleep=sleep,
+        )
+
     content: str | None = response.choices[0].message.content if response.choices else None
     if not content:
         _log.warning("LLM returned empty content (model=%s)", model)

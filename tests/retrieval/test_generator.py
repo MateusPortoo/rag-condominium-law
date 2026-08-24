@@ -2,8 +2,20 @@
 
 from unittest.mock import MagicMock
 
+import pytest
+from groq import APIConnectionError as GroqAPIConnectionError
+from groq import AuthenticationError as GroqAuthenticationError
+
+from rag_condominios.retrieval import generator
 from rag_condominios.retrieval.generator import build_context, generate
 from rag_condominios.retrieval.pipeline import RetrievalResult
+
+
+@pytest.fixture(autouse=True)
+def _reset_breaker():
+    generator._generate_breaker._reset()
+    yield
+    generator._generate_breaker._reset()
 
 
 def _make_chunk(text: str, lei: str = "lei_4591", artigo: str = "Art. 1") -> RetrievalResult:
@@ -66,3 +78,52 @@ def test_generate_empty_response_returns_empty_string() -> None:
 
     result = generate("pergunta", chunks, groq_client)
     assert result == ""
+
+
+def test_generate_retries_transient_error_then_succeeds() -> None:
+    groq_client = MagicMock()
+    success_response = MagicMock()
+    success_response.choices[0].message.content = "Resposta."
+    groq_client.chat.completions.create.side_effect = [
+        GroqAPIConnectionError(request=MagicMock()),
+        success_response,
+    ]
+    chunks = [_make_chunk("contexto")]
+
+    result = generate("pergunta", chunks, groq_client, sleep=lambda _: None)
+
+    assert result == "Resposta."
+    assert groq_client.chat.completions.create.call_count == 2
+
+
+def test_generate_falls_back_to_secondary_client_when_primary_breaker_opens() -> None:
+    groq_client = MagicMock()
+    groq_client.chat.completions.create.side_effect = GroqAPIConnectionError(request=MagicMock())
+
+    openai_client = MagicMock()
+    openai_client.chat.completions.create.return_value.choices[0].message.content = "Resposta via fallback."
+
+    chunks = [_make_chunk("contexto")]
+
+    result = generate(
+        "pergunta",
+        chunks,
+        groq_client,
+        fallback_client=openai_client,
+        fallback_model="gpt-4o-mini",
+        sleep=lambda _: None,
+    )
+
+    assert result == "Resposta via fallback."
+    openai_client.chat.completions.create.assert_called_once()
+
+
+def test_generate_reraises_when_no_fallback_and_primary_fails() -> None:
+    groq_client = MagicMock()
+    groq_client.chat.completions.create.side_effect = GroqAuthenticationError(
+        message="bad key", response=MagicMock(status_code=401), body=None
+    )
+    chunks = [_make_chunk("contexto")]
+
+    with pytest.raises(GroqAuthenticationError):
+        generate("pergunta", chunks, groq_client, sleep=lambda _: None)
