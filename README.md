@@ -115,11 +115,11 @@ Results are reported per golden set category: simple, multi-chunk, different-voc
 
 ## Debug cases
 
-### DC-01: wrong reranker language (in progress)
+### DC-01: wrong reranker language (fix shipped, delta not yet documented)
 
-`ms-marco-MiniLM-L-6-v2` was trained on English, but the corpus is in Portuguese. The hypothesis is that the reranker misordered chunks it was never trained to understand, which should show up as depressed `context_precision`. The fix is swapping it for `BAAI/bge-reranker-v2-m3`, which handles multiple languages.
+`ms-marco-MiniLM-L-6-v2` was trained on English, but the corpus is in Portuguese. The hypothesis is that the reranker misordered chunks it was never trained to understand, which should show up as depressed `context_precision`. The fix — swapping it for `BAAI/bge-reranker-v2-m3`, which handles multiple languages — has been merged.
 
-Baseline and post-fix numbers are pending. The golden set is small (about 4 examples per category), so the delta will be directional rather than statistically conclusive.
+Baseline and post-fix RAGAS numbers are not yet recorded in the repo; run `python scripts/run_evaluate.py` before and after to capture them. The golden set is small (about 4 examples per category), so the delta will be directional rather than statistically conclusive.
 
 ---
 
